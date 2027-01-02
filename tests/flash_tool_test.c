@@ -39,7 +39,7 @@ static int sim_reloads, sim_back, sim_armed, sim_away, sim_silent, sim_away_list
 static int sim_stale;       /* listings that still have the card after it left: only Windows has those */
 static int sim_twin;        /* a second card with the same serial number, plugged in after the card was opened */
 static int sim_opened;      /* the card was opened again after its restart */
-static int sim_trial;       /* so often the new firmware's flash still reads 00 00 instead of its magic: its trial boot */
+static int sim_trial;       /* so often the new firmware's flash still reads with a cleared bit, or as 00 00 (earlier builds): its trial boot */
 static int sim_heads;       /* how often the start of the flash was read after the restart */
 
 /* One listing. Is the card in it (see sim_is_rom for as what), and another card's ROM loader? */
@@ -148,7 +148,9 @@ static int sim_transfer(libusb_device_handle *h, uint8_t type, uint8_t req, uint
             if (!(sim_pins & 0x10)) memset(page_buf, 0xFF, 256);
             if (sim_opened && !page_no) {
                 sim_heads++;
-                if (sim_trial) { sim_trial--; page_buf[0] = page_buf[1] = 0; }
+                if (sim_trial & 1) page_buf[0x2F] = 0xFE;
+                else if (sim_trial) page_buf[0] = page_buf[1] = 0;
+                if (sim_trial) sim_trial--;
             }
         }
     } else if (d[0] == 0xF7) memcpy(resp, page_buf + d[6], 8);
@@ -288,6 +290,19 @@ static int os_feature(int get, uint8_t *b, unsigned len, unsigned timeout) {
 static char name[] = "/tmp/flash_tool_testXXXXXX";
 static uint8_t file[S_IMAGE_LEN];
 static unsigned file_len;
+
+/* What src/trial_boot.c leaves in an image that has worked: the same bits cleared in the last header byte and in the
+ * header's checksum (bits = 0: 4F 4B at 0x0C, as builds did before) */
+static void set_mark(uint8_t *d, uint8_t bits) {
+    if (!bits) { d[0x0C] = 0x4F; d[0x0D] = 0x4B; }
+    d[0x2F] &= (uint8_t)~bits;
+    d[file_len - 3] &= (uint8_t)~bits;
+}
+static uint8_t low_bits(int n) {            /* the lowest n bits of the checksum */
+    uint8_t v = file[file_len - 3], r = 0;
+    while (n--) { uint8_t b = (uint8_t)(v & -v); r |= b; v ^= b; }
+    return r;
+}
 
 /* An image with a device descriptor for pid (0 = none), as packed by tools/pack_fw.py */
 static void make_image(uint16_t pid, int s, unsigned code_len) {
@@ -465,30 +480,42 @@ int main(void) {
     }
 
     /* the firmware's mark for an image that has worked is no difference, and gets neither into a backup nor onto a card */
-    for (int im = 2; im < 4; im++) for (int fast = 0; fast < 2; fast++) {
-        make_image(pids[im], 1, 0x18000);
+    for (int im = 0; im < 4; im++) for (int fast = 0; fast < 2; fast++) for (int n = 0; n < 3; n++) {
+        const int s = im > 1;
+        make_image(pids[im], s, s ? 0x18000 : 0xF6EB);
+        const uint8_t bits = low_bits(n);
         make_card(VID, pids[im], fast);
         CHECK(run(NULL, NULL) == 0 && WRITTEN());
-        sim_flash[0x0C] = 0x4F; sim_flash[0x0D] = 0x4B;
+        set_mark(sim_flash, bits);
         CHECK(run(NULL, "-v") == 0);
-        CHECK(backup() == 0 && backup_len == S_IMAGE_LEN && !memcmp(backup_data, file, S_IMAGE_LEN));
+        CHECK(backup() == 0 && (!s || backup_len == S_IMAGE_LEN) && !memcmp(backup_data, file, file_len));
+        if (!s) {                                               /* the same from the ROM loader */
+            sim_vid = 0x534D; sim_pid = 0x2130;
+            CHECK(backup() == 0 && !memcmp(backup_data, file, file_len));
+            sim_vid = VID; sim_pid = pids[im];
+        }
+        sim_erases = 0;
+        CHECK(run(NULL, NULL) == 0 && WRITTEN());               /* and the next update is accepted */
+        set_mark(sim_flash, bits);
         sim_flash[0x0E] ^= 1;
         CHECK(run(NULL, "-v") == 1);
-        file[0x0C] = 0x4F; file[0x0D] = 0x4B;
-        make_card(VID, 0x0001, 0); sim_board = pids[im];
-        CHECK(run(names[im], NULL) == 0 && sim_flash[0x0C] == 0xFF && sim_flash[0x0D] == 0xFF);
-    }
-    for (int im = 0; im < 2; im++) for (int fast = 0; fast < 2; fast++) {
-        make_image(pids[im], 0, 0xF6EB);
-        make_card(VID, pids[im], fast);
-        CHECK(run(NULL, NULL) == 0 && WRITTEN());
-        sim_flash[0x0C] = 0x4F; sim_flash[0x0D] = 0x4B;
-        CHECK(run(NULL, "-v") == 0);
-        CHECK(backup() == 0 && !memcmp(backup_data, file, file_len));
-        sim_vid = 0x534D; sim_pid = 0x2130;                     /* the same from the ROM loader */
-        CHECK(backup() == 0 && !memcmp(backup_data, file, file_len));
-        file[0x0C] = 0x4F; file[0x0D] = 0x4B;
-        CHECK(run(names[im], NULL) == 0 && sim_flash[0x0C] == 0xFF && sim_flash[0x0D] == 0xFF);
+        sim_flash[0x0E] ^= 1;
+        if (n) {
+            sim_flash[file_len - 3] |= low_bits(1);             /* the trial isn't over: not the image yet */
+            CHECK(run(NULL, "-v") == 1);
+            sim_flash[file_len - 3] &= (uint8_t)~bits;
+            sim_flash[0x20] = 0xFE; sim_flash[file_len - 3]--;  /* a stock header with a name that ends there: as it is */
+            if (sim_flash[file_len - 3] != 0xFF) {
+                CHECK(backup() == 0 && backup_data[0x2F] == (uint8_t)~bits);
+            }
+        }
+        uint8_t was[S_IMAGE_LEN];
+        memcpy(was, file, sizeof was);
+        set_mark(file, bits);
+        make_card(s ? VID : 0x534D, s ? 0x0001 : 0x2130, 0); sim_board = pids[im];
+        CHECK(run(names[im], NULL) == 0);
+        memcpy(file, was, sizeof was);
+        CHECK(WRITTEN());
     }
 
     /* the stock MS2131S firmware leaves the flash off its pins: the tool connects it */

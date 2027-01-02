@@ -132,7 +132,7 @@ OUTLINE_KEEP = main led_poll reg_wait aclk_write aclk_t0_isr evt_waiting evt_nex
             spi_xfer spi_read_end spi_flash_write_page dwc3_mem_read_bytes ep0_put ep0_flush \
             dwc_hdmi_read32 dwc_hdmi_write32 dwc_hdmi_mod32 \
             hdmirx_get_pixclk_raw video_pkt_progress hdmitx_poll hdmitx_has_monitor \
-            reload_switch reload_go reload_catch handover_isr flash_trial_poll restart_go
+            reload_switch reload_go reload_catch handover_isr restart_go
 ifdef S_TEMPLATE
 # Every pass or every byte; wd_restart and restart_go_rom move the stack, so they can't call anything (nor can restart_go)
 OUTLINE_KEEP += wd_restart restart_go_rom audio_stall_poll uvc_stall_poll \

@@ -64,8 +64,7 @@ void restart_reload(void) {
 
 /* 100..200 ms after the request, so that the host has had its answer. The streams end one poll earlier. */
 void restart_tick(void) {
-    /* While the image's first 4 KB are being written again, the header is only in RAM until that is done */
-    if (!restart_ticks || flash_trial_writing()) return;
+    if (!restart_ticks) return;
     if (flash_update_state == FLASH_UPDATE_ACTIVE) {
         restart_ticks = 0u;
         return;
@@ -80,8 +79,7 @@ void restart_tick(void) {
 
 #else
 void restart_request(uint8_t val) {
-    /* While the image's first 4 KB are being written again, the header is only in RAM */
-    if (!(val & 1u) || flash_trial_writing()) return;
+    if (!(val & 1u)) return;
     restart_note[3] = RESTART_REQUEST;
     restart_go();
 }

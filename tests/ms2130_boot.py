@@ -9,11 +9,14 @@ import random
 import re
 import sys
 
-from ms2130s_boot import CLEAR_HEADER, MARK, bridge, dumps, put, run_simulator
+from ms2130s_boot import bridge, dumps, flash_start, put, run_simulator
 
 CPU_CLK = 0xFF13        # 0 = the crystal. A reset at any other clock hangs a real MS2130 until a replug
 ROM_SWITCH = 0xF20B     # src/reload.c: behind this instruction the ROM's loader runs
-NEW, KNOWN = ([put(0x6104, [0x3c, 0xc3, 0xf6, 0xeb]), put(0x6110, mark)] for mark in ([0xff, 0xff], MARK))
+(CLEAR_HEADER, _NEW), (READ_HEADER, _KNOWN), (_, _CLEARED) = (flash_start(0xf6eb, 0xf71b, s) for s in ("new", "proven", "cleared"))
+NEW, KNOWN, CLEARED, RESTORE = ([put(0x6100, a)] for a in (_NEW, _KNOWN, _CLEARED, _CLEARED + bytes(8) + _KNOWN))
+# The write in between: one byte, the low half of the checksum
+MAKE_VALID = READ_HEADER + bytes([6, 2, 0, 0xf7, 0x1c, _KNOWN[57], 5, 0xff]) + READ_HEADER
 
 
 def symbol(build, name):
@@ -86,19 +89,20 @@ def simulate(build, board, case):
     # hdmirx_poll() runs in the main loop only, usb_hid_poll() also in waits
     poll = symbol(build, "usb_hid_poll" if case in ('new', 'known') else "hdmirx_poll")
     why = symbol(build, "restart_dbg_why")
-    trial = "_flash_trial_poll " in (build / "open_ms2130.map").read_text()
+    trial = "_flash_trial_stop " in (build / "open_ms2130.map").read_text()
     state = symbol(build, "trial_dbg_state") if trial else 0x6006     # a release has none: a byte that stays 0
     answer = static(build, "hid_cmd", "hid_resp_buf")
     cmds = start(build, poll, KNOWN if case in ('known', 'restart', 'reload') else NEW) + ['run'] * 6
     fast_clock = put(CPU_CLK, [int(board == "ms2130")])
     tick = [put(static(build, "hdmirx", "hdmi_poll_div"), [0x7f, 0x3e]), 'run']     # the 10 Hz poll is due
-    usb_works = [put(static(build, "usb_hid", "usb_config_val"), [1]), *tick * 29, f'dx {state:#x} {state + 7:#x}', *tick]
+    usb_works = [put(static(build, "usb_hid", "usb_config_val"), [1]), *tick * 29, f'dx {state:#x} {state + 7:#x}',
+                 'fill xram 0x6200 0x62ff 0', put(0x6002, [0]), *RESTORE, *tick]
     if case.startswith('signal'):
         cmds += signal(build, int(case[6:]))
     elif case == 'proven':      # a host has set the card up: 3 s later the flash is worked on
         cmds += usb_works
     elif case == 'early':       # the header is still cleared
-        cmds += [fast_clock, *request(build, RESTART)]
+        cmds += [fast_clock, *request(build, RESTART, CLEARED)]
     elif case == 'restart':     # a new image has been written, which the program in RAM is not
         cmds += [fast_clock, *request(build, RESTART, NEW)]
     elif case in ('reload', 'refused'):     # "restart --reload", and the ROM loads a new image, here the same program
@@ -109,15 +113,15 @@ def simulate(build, board, case):
     elif case == 'flash':       # another image is written in the first seconds of this one: that ends its trial
         cmds += [*request(build, ERASE), *usb_works]
     cmds += ['ds 0x80 0x87', f'dx {state:#x} {state + 7:#x}', f'dx {why:#x} {why + 7:#x}', 'dx 0x6000 0x6007',
-             'dx 0x6200 0x6227']
+             'dx 0x6200 0x6287']
     out = run_simulator(build, cmds, poll)
     rows = dumps(out)
     stack = {int(h, 16) for h in re.findall(r"^0x80 [0-9a-f]{2} ([0-9a-f]{2}) ", out, re.M)}
     assert len(stack) == 1, (case, 'the stack grows', stack)
     resets, fast, _, before_usb, before_clock = rows[0x6000][-1][:5]
     states = [r[0] for r in rows[state]]
-    sent = b"".join(rows[a][-1] for a in range(0x6200, 0x6228, 8))
-    cleared = CLEAR_HEADER.index(bytes([0x02, 0, 0, 0, 0, 0])) + 6
+    sent = b"".join(rows[a][-1] for a in range(0x6200, 0x6288, 8))
+    cleared = len(READ_HEADER) + 6      # the byte has been sent
     restarted = case in ('early', 'restart')
     reloads = case == 'reload' or case == 'refused' and not trial
     count = rows[0x6000][-1][5]
@@ -129,24 +133,24 @@ def simulate(build, board, case):
         # (writing another image is a write, of course)
         assert (6 not in sent or case == 'flash') and not any(states), (case, states, sent.hex())
         return f"Release: {case}: the same start, without a trial and without a write to the flash"
-    if case in ('new', 'reload'):           # its magic is overwritten, and only then comes USB
-        assert sent[:cleared] == CLEAR_HEADER[:cleared] and before_usb >= cleared and states == [1], (before_usb, sent.hex())
+    if case in ('new', 'reload'):           # its header checksum is made wrong, and only then comes USB
+        assert sent[:len(CLEAR_HEADER)] == CLEAR_HEADER and before_usb >= cleared and states == [1], (before_usb, sent.hex())
         assert before_clock >= cleared or board == "ms2131", before_clock    # the MS2131 stays at the crystal
     elif case in ('known', 'early', 'restart'):     # only read
-        assert sent[:18] == CLEAR_HEADER[:18] and 6 not in sent and states == [case == 'early'], (case, states, sent.hex())
+        assert sent[:len(READ_HEADER)] == READ_HEADER and 6 not in sent and states == [case == 'early'], (case, states, sent.hex())
     elif case == 'refused':
         assert states == [1], states
     elif case == 'flash':
         assert states == [0, 0], states
     elif case == 'proven':
-        assert states[0] == 1 and states[1] > 1, (case, 'waits for USB, then goes on', states)
+        assert states == [1, 2] and sent[:len(MAKE_VALID)] == MAKE_VALID, (case, states, sent.hex())
     else:
         bit = static(build, "hdmirx", "hdmi_locked")    # a bit address: from byte 0x20 on
         locked = [bytes.fromhex(h)[bit >> 3] >> (bit & 7) & 1 for h in re.findall(r"^0x20 ((?:[0-9a-f]{2} ){8})", out, re.M)]
         assert 1 in locked and 0 in locked[locked.index(1):] and locked[-1] == 1, (case, 'lock, loss, lock', locked)
     return {'new': "A new image is not bootable any more before it touches USB",
             'known': "One that has had USB working is left alone, and nothing is written",
-            'proven': "With USB set up for 3 s, a new image starts to make itself bootable",
+            'proven': "With USB set up for 3 s, a new image makes itself bootable with one byte",
             'early': "A restart before that goes on with the trial",
             'restart': "A later one leaves the image in the flash alone",
             'reload': "A reload goes to the ROM loader, and a new image gets its trial",

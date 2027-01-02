@@ -95,13 +95,8 @@ static void shift(void) {
 #define SPIDAT (*data_reg())
 #define SPIF   (*spif_bit())
 
-static uint8_t code[0x1000];        /* the running program */
-#define CODE_BYTE(a) (*code_at(a))
-static unsigned undrained;          /* bytes of it read since USB events were let through */
-static const uint8_t *code_at(unsigned a) { CHECK(a < 0x1000 - 0x30 && ++undrained <= 256); return &code[a]; }
-
 static unsigned drains;
-void usb_hid_drain_long(void) { drains++; undrained = 0; }
+void usb_hid_drain_long(void) { drains++; }
 #ifdef BOARD_MS2130S
 static int usb_works;
 void restart_usb_works(void) { usb_works = 1; }
@@ -153,131 +148,100 @@ static void put_page(unsigned page) {
 }
 #endif
 static void update(unsigned from, unsigned to) { for (unsigned p = from; p < to; p++) put_page(p); }
-/* What the flash holds after the trial: the image with the mark */
-static int marked(void) {
-    return flash[0x0C] == FLASH_MARK0 && flash[0x0D] == FLASH_MARK1
-        && !memcmp(flash, image, 0x0C) && !memcmp(flash + 0x0E, image + 0x0E, IMAGE_LEN - 0x0E);
+#define SUM_LOW (IMAGE_LEN - 3)
+/* What the ROM checks (the code never changes here) */
+static int bootable(void) {
+    return flash[0] == 0x3C && flash[1] == 0xC3
+        && (flash[SUM_LOW - 1] << 8 | flash[SUM_LOW]) == flash_header_checksum(flash);
 }
-static int bootable(void) { return flash[0] == 0x3C && flash[1] == 0xC3; }
+/* What the flash holds after n trials: the image, but with the lowest n bits that the checksum has cleared in both places */
+static int marked(int n) {
+    uint8_t bits = 0, v = image[SUM_LOW];
+    while (n--) { bits |= (uint8_t)(v & -v); v &= (uint8_t)(v - 1); }
+    return flash[0x2F] == (uint8_t)~bits && flash[SUM_LOW] == (image[SUM_LOW] & ~bits) && !memcmp(flash, image, 0x2F)
+        && !memcmp(flash + 0x30, image + 0x30, SUM_LOW - 0x30) && !memcmp(flash + SUM_LOW + 1, image + SUM_LOW + 1, 2);
+}
+
+static void start(uint8_t why) {                         /* what the startup code clears, then main() */
+    trial_dbg_cleared = 0; trial_dbg_state = TRIAL_OFF;
+    flash_trial_clear_header(why);
+}
+static void new_image(void) { reset(); memcpy(flash, image, IMAGE_LEN); flash_update_abort(); }
+static void boot(void) {
+    new_image(); start(RESTART_COLD);
+    CHECK(trial_dbg_cleared && trial_dbg_state == TRIAL_WAIT && !bootable() && writes == 1);
+}
 
 static void test_trial(void) {
     static const struct { int fault; unsigned at; } bad[] = { {DEAD, 0}, {DEAD, 1}, {FF, 0}, {FF, 1}, {STUCK, 0} };
-    reset(); memcpy(flash, image, IMAGE_LEN); trial_dbg_cleared = 0;
-    flash_trial_clear_header(0);
-    CHECK(trial_dbg_cleared && !flash[0] && !flash[1] && writes == 1);
-    CHECK(!memcmp(flash + 2, image + 2, IMAGE_LEN - 2));
+    boot();
+    CHECK(flash[0x2F] != 0xFF && !memcmp(flash, image, 0x2F) && !memcmp(flash + 0x30, image + 0x30, IMAGE_LEN - 0x30));
     for (unsigned i = 0; i < sizeof bad / sizeof *bad; i++) {
-        reset(); memcpy(flash, image, IMAGE_LEN); trial_dbg_cleared = 0;
+        new_image();
         fault = bad[i].fault; fail_at = bad[i].at;
-        flash_trial_clear_header(0);          /* must return */
+        start(RESTART_COLD);                  /* must return */
         CHECK(trial_dbg_cleared == (bad[i].fault == STUCK));
         CHECK(xfers < 3000000);
     }
-    reset(); memset(flash, 0, 16); trial_dbg_cleared = 0;
-    flash_trial_clear_header(0);              /* never saw a magic: claim and write nothing */
-    CHECK(!trial_dbg_cleared && !writes);
+    /* No image, one that the ROM wouldn't start, a stock header with a long name, no bit to clear: nothing is written */
+    for (int i = 0; i < 4; i++) for (int why = 0; why < 2; why++) {
+        new_image();
+        if (i == 0) memset(flash, 0xFF, 16);
+        if (i == 1) flash[8] ^= 3;
+        if (i == 2) { flash[0x2F] = 'o'; flash[SUM_LOW - 1] = (uint8_t)(flash_header_checksum(flash) >> 8);
+                      flash[SUM_LOW] = (uint8_t)flash_header_checksum(flash); }
+        if (i == 3) { flash[0x10] = (uint8_t)(flash[0x10] - image[SUM_LOW]); flash[SUM_LOW] = 0; CHECK(bootable()); }
+        start(why ? RESTART_REQUEST : RESTART_COLD);
+        CHECK(!trial_dbg_cleared && trial_dbg_state == TRIAL_OFF && !writes);
+        flash_trial_usb_works(); CHECK(!writes);
+    }
 }
 
 /* A restart without a power cycle: the program in RAM may not be the image in flash any more */
 static void test_trial_restart(void) {
-    reset(); memcpy(flash, image, IMAGE_LEN); trial_dbg_cleared = 0; trial_dbg_state = TRIAL_OFF;
-    flash_trial_clear_header(1);
-    CHECK(!writes && flash[0] == 0x3C && flash[1] == 0xC3 && trial_dbg_state == TRIAL_OFF);
-    flash_trial_clear_header(0);             /* power-up, then a restart before the 3 s are over */
-    CHECK(trial_dbg_state == TRIAL_WAIT && writes == 1);
-    trial_dbg_state = TRIAL_OFF;
-    flash_trial_clear_header(1);
-    CHECK(trial_dbg_state == TRIAL_WAIT && writes == 1);   /* goes on waiting to put it back */
-    memset(flash, 0xFF, 16); trial_dbg_state = TRIAL_OFF;  /* no image: nothing to put back */
-    flash_trial_clear_header(1);
-    CHECK(trial_dbg_state == TRIAL_OFF && writes == 1);
+    new_image(); start(RESTART_REQUEST);
+    CHECK(!writes && bootable() && trial_dbg_state == TRIAL_OFF);
+    boot();                                   /* power-up, then a restart before the 3 s are over */
+    start(RESTART_REQUEST);
+    CHECK(trial_dbg_state == TRIAL_WAIT && writes == 1);   /* goes on waiting to put it right */
+    flash_trial_usb_works(); CHECK(trial_dbg_state == TRIAL_DONE && bootable() && marked(1));
 }
-
-/* A valid magic always stands on a whole image, whenever the power goes */
-static int steps(int n) {
-    int i = 0;
-    for (; i < n && trial_dbg_state != TRIAL_DONE && trial_dbg_state != TRIAL_FAILED; i++) {
-        unsigned w = writes;
-        flash_trial_poll();
-        CHECK(!undrained || trial_dbg_state == TRIAL_FAILED);
-        CHECK(writes - w <= 2);              /* one page per main loop pass, the magic with the last */
-        CHECK(!bootable() || (flash_update_state == FLASH_UPDATE_DONE ? !memcmp(flash, image, IMAGE_LEN) : marked()));
-    }
-    return i;
-}
-static void boot(void) {
-    reset(); memcpy(flash, image, IMAGE_LEN); flash_update_abort();
-    trial_dbg_cleared = 0; trial_dbg_state = TRIAL_OFF; trial_waits = 0; spi_erasing = 0;
-    flash_trial_clear_header(0);
-    CHECK(trial_dbg_state == TRIAL_WAIT && !bootable());
-}
-static void configured(void) { flash_trial_usb_works(); CHECK(trial_dbg_state == TRIAL_CHECK); }    /* restart_usb_tick() */
 
 static void test_restore(void) {
-    unsigned total, ops;
-    boot(); steps(100); CHECK(writes == 1);              /* no host, no write */
-    configured();
-    total = steps(1000); ops = writes;
-    CHECK(trial_dbg_state == TRIAL_DONE && bootable() && marked());
-    CHECK(erases[0] == 1 && ops == 1 + 1 + 16 + 1);
-    for (unsigned s = 1; s < FLASH_SIZE / 4096; s++) CHECK(!erases[s]);
-    flash_trial_usb_works(); flash_trial_poll(); CHECK(writes == ops);
+    boot();
+    flash_trial_usb_works();
+    CHECK(trial_dbg_state == TRIAL_DONE && bootable() && marked(1) && writes == 2);
+    for (unsigned s = 0; s < FLASH_SIZE / 4096; s++) CHECK(!erases[s]);
+    flash_trial_usb_works(); CHECK(writes == 2);
 
-    /* flash holds something else than the running program: nothing is erased */
-    static const unsigned at[] = { 0x08, 0x30, 0x123, 0xFFF, IMAGE_LEN - 4, IMAGE_LEN - 3 };
+    /* the header in the flash isn't the one from the start any more: nothing is written */
+    static const unsigned at[] = { 0, 2, 0x08, 0x1F, 0x2F, IMAGE_LEN - 4, IMAGE_LEN - 3 };
     for (unsigned i = 0; i < sizeof at / sizeof *at; i++) {
-        boot(); flash[at[i]] ^= 1; configured(); steps(1000);
+        boot(); flash[at[i]] ^= 0x60; flash_trial_usb_works();
         CHECK(trial_dbg_state == TRIAL_FAILED && writes == 1 && !bootable());
     }
-    /* another flash operation during the erase waits for it */
-    boot(); configured();
-    while (trial_dbg_state != TRIAL_ERASE) flash_trial_poll();
-    CHECK(busy);
-    uint8_t b[4]; spi_flash_read(0x5000, b, 4);
-    CHECK(!busy && !memcmp(b, image + 0x5000, 4));
-    steps(1000); CHECK(trial_dbg_state == TRIAL_DONE && marked());
     /* an update at any point wins */
-    for (unsigned n = 0; n <= total; n++) {
-        boot(); configured(); steps(n);
-        flash_update_begin(); steps(5); update(0, 0x80); steps(5); CHECK(!bootable());
-        update(0x80, PAGES); steps(100);
+    for (unsigned n = 0; n <= PAGES; n++) {
+        boot();
+        if (!n) flash_trial_usb_works();
+        flash_update_begin(); update(0, n); flash_trial_usb_works(); CHECK(n == PAGES || !bootable());
+        update(n, PAGES); flash_trial_usb_works();
         CHECK(flash_update_state == FLASH_UPDATE_DONE && !memcmp(flash, image, IMAGE_LEN));
     }
-    /* the flash fails somewhere */
-    for (unsigned k = DEAD; k <= STUCK; k++) for (unsigned w = 1; w < ops; w++) {
-        boot(); configured(); fault = k; fail_at = w; steps(300);
-        CHECK(!bootable() && trial_dbg_state != TRIAL_DONE);
+    /* the flash fails before the write or during it: never DONE, and it returns */
+    for (unsigned k = DEAD; k <= STUCK; k++) for (unsigned w = 1; w < 3; w++) {
+        boot(); fault = k; fail_at = w; xfers = 0; flash_trial_usb_works();
+        CHECK(trial_dbg_state == TRIAL_FAILED && !flash_trial_pending() && xfers < 3000000 && bootable() == (w == 2 || k == STUCK));
     }
-    /* an erase that never ends is given up, or the card would refuse every restart until a replug. The operation
-       after that still waits for it, but not forever, and works when the flash is done after all */
-    for (int k = FF; k <= STUCK; k++) for (int late = 0; late < 2; late++) {
-        boot(); configured();
-        while (trial_dbg_state != TRIAL_ERASE) flash_trial_poll();
-        fault = k; fail_at = 0;
-        long n = 0; while (flash_trial_writing() && n < 100000) { flash_trial_poll(); n++; }
-        CHECK(trial_dbg_state == TRIAL_FAILED && n == 65536 && !flash_trial_pending() && !bootable());
-        if (late) { fault = OK; busy = 50; }
-        xfers = 0; spi_flash_read(0x5000, b, 4);
-        CHECK(!busy && (late ? !memcmp(b, image + 0x5000, 4) : xfers > 200) && xfers < 3000000);
-        steps(10); CHECK(trial_dbg_state == TRIAL_FAILED);
-    }
-}
-
-static void start(uint8_t why) {                         /* what the startup code clears, then main() */
-    trial_dbg_cleared = 0; trial_dbg_state = TRIAL_OFF; trial_waits = 0; spi_erasing = 0;
-    flash_trial_clear_header(why);
 }
 
 /* One trial per image, not one per boot */
 static void test_mark(void) {
-    boot(); configured(); steps(1000); CHECK(marked() && bootable());
+    boot(); flash_trial_usb_works(); CHECK(marked(1) && bootable());
     reset();
     for (int i = 0; i < 50; i++) {
         start(RESTART_COLD); CHECK(trial_dbg_state == TRIAL_OFF && !trial_dbg_cleared);
-        if (i & 1) {
-            flash_trial_usb_works();
-            steps(20);
-        }
+        if (i & 1) flash_trial_usb_works();
     }
     CHECK(!writes && bootable());
     /* Restarts leave it alone */
@@ -285,29 +249,24 @@ static void test_mark(void) {
 #ifdef BOARD_MS2130S
     /* Its watchdog's, too, when USB is known to work. A hang before that takes it out of the ROM's hands... */
     start(RESTART_WATCHDOG); CHECK(!writes && trial_dbg_state == TRIAL_OFF);
-    start(RESTART_HUNG); CHECK(writes == 1 && !bootable() && trial_dbg_state == TRIAL_WAIT);
-    start(RESTART_HUNG); CHECK(writes == 1 && trial_dbg_state == TRIAL_WAIT);
-    /* ...until a host has used the card after all, also across one more restart */
-    start(RESTART_REQUEST);
-    flash_trial_usb_works();
-    steps(1000); CHECK(trial_dbg_state == TRIAL_DONE && bootable() && marked());
-    /* A backup with the mark is written without it, one with the stock date as it is */
-    for (int stock = 0; stock < 2; stock++) {
-        uint8_t was[2] = { image[0x0C], image[0x0D] };
-        image[0x0C] = stock ? 0x14 : FLASH_MARK0; image[0x0D] = stock ? 0x19 : FLASH_MARK1;
-        usb_works = 0; flash_update_begin(); CHECK(usb_works);
-        update(0, 0x181); CHECK(bootable() && flash_update_state == FLASH_UPDATE_DONE);
-        CHECK(flash[0x0C] == (stock ? 0x14 : 0xFF) && flash[0x0D] == (stock ? 0x19 : 0xFF));
-        start(RESTART_COLD); CHECK(!bootable() && trial_dbg_state == TRIAL_WAIT);
-        image[0x0C] = was[0]; image[0x0D] = was[1];
+    for (int n = 2; n < 9; n++) {
+        const int left = __builtin_popcount(image[SUM_LOW]) >= n;       /* each time takes a bit */
+        reset();
+        start(RESTART_HUNG); CHECK(writes == (unsigned)left && bootable() == !left);
+        CHECK(trial_dbg_state == (left ? TRIAL_WAIT : TRIAL_OFF));
+        start(RESTART_HUNG); CHECK(writes == (unsigned)left);
+        /* ...until a host has used the card after all, also across one more restart */
+        start(RESTART_REQUEST);
+        flash_trial_usb_works();
+        CHECK(bootable() && (!left || (trial_dbg_state == TRIAL_DONE && marked(n))));
     }
+    /* A backup with those bits that another tool writes is an image like any other */
+    uint8_t was[sizeof image];
+    memcpy(was, image, sizeof was); memcpy(image, flash, IMAGE_LEN);
+    usb_works = 0; flash_update_begin(); CHECK(usb_works);
+    update(0, 0x181); CHECK(bootable() && flash_update_state == FLASH_UPDATE_DONE && !memcmp(flash, image, IMAGE_LEN));
+    memcpy(image, was, sizeof was);
 #endif
-    /* Half a mark is none */
-    for (int i = 0; i < 2; i++) {
-        reset(); memcpy(flash, image, IMAGE_LEN);
-        flash[0x0C] = FLASH_MARK0; flash[0x0D] = FLASH_MARK1; flash[0x0C + i] ^= 1;
-        start(RESTART_COLD); CHECK(!bootable());
-    }
 }
 
 #ifdef BOARD_MS2130S
@@ -372,7 +331,7 @@ static void replug(void) {
     settings_init();
 }
 
-/* Saved settings: kept over a restart, never outside their sector, also during the header rewrite */
+/* Saved settings: kept over a restart, never outside their sector */
 static void test_settings(void) {
     boot(); memset(flash + IMAGE_LEN, 0xFF, FLASH_SIZE - IMAGE_LEN);
     replug(); settings_apply();
@@ -384,17 +343,6 @@ static void test_settings(void) {
     for (int i = 0; i < 600; i++) CHECK(settings_set(SETTING_FORCE_USB2, (uint8_t)(i & 1)) == SETTINGS_OK);   /* wraps */
     CHECK(erases[SETTINGS] >= 2); replug();
     CHECK(settings_get(SETTING_FORCE_USB2) == 1 && settings_get(SETTING_HPD_ON_STREAM) == 1);
-    /* A save at any point of the header rewrite disturbs neither */
-    for (int at = 0; at < 60; at++) {
-        boot(); configured(); replug();
-        for (int i = 0; i < 200 && trial_dbg_state != TRIAL_DONE; i++) {
-            if (i == at) CHECK(settings_set(SETTING_FORCE_USB2, (uint8_t)(at & 1)) == SETTINGS_OK);
-            flash_trial_poll();
-            CHECK(!bootable() || marked());
-        }
-        CHECK(trial_dbg_state == TRIAL_DONE && bootable() && marked());
-        replug(); CHECK(settings_get(SETTING_FORCE_USB2) == (at & 1));
-    }
     /* An update leaves them alone, and a dead flash is reported */
     flash_update_begin(); update(0, PAGES); CHECK(flash_update_state == FLASH_UPDATE_DONE);
     replug(); CHECK(settings_get(SETTING_HPD_ON_STREAM) == 1);
@@ -416,14 +364,15 @@ int main(void) {
     unsigned h = 0, c = 0;
     memset(image, 0xFF, sizeof image);
     for (unsigned i = 0; i < IMAGE_LEN - 4; i++) image[i] = (uint8_t)(i * 7 + (i >> 8));
+    memset(image, 0xFF, 0x30);                             /* as tools/pack_fw.py makes it */
     image[0] = 0x3C; image[1] = 0xC3;
+    image[2] = 0x80; image[3] = 0; image[8] = 0x80; image[9] = image[10] = image[11] = 0;
 #ifndef BOARD_MS2130S
     image[2] = (IMAGE_LEN - 0x34) >> 8; image[3] = (IMAGE_LEN - 0x34) & 0xFF;
 #endif
     for (unsigned i = 2; i < 0x30; i++) if (i < 0xC || i > 0xF) h += image[i];
     for (unsigned i = 0x30; i < IMAGE_LEN - 4; i++) c += image[i];
     image[IMAGE_LEN - 4] = h >> 8; image[IMAGE_LEN - 3] = h; image[IMAGE_LEN - 2] = c >> 8; image[IMAGE_LEN - 1] = c;
-    memcpy(code, image + 0x30, sizeof code);
     test_trial(); test_trial_restart();
     test_restore();
     for (fast = 0; fast < 2; fast++) {

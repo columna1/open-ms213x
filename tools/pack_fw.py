@@ -80,6 +80,10 @@ def pack_image(code: bytes) -> bytes:
     if len(code) == 0 or len(code) > MAX_CODE_LEN:
         raise ValueError(f"Code size {len(code)} out of range (1..{MAX_CODE_LEN})")
     hdr = make_header(len(code))
+    if calc_header_csum(hdr) & 0xFF == 0 and len(code) < MAX_CODE_LEN:
+        # The trial boot needs a bit in there that it can clear (src/trial_boot.c)
+        code += b"\xff"
+        hdr = make_header(len(code))
     hdr_csum = calc_header_csum(hdr)
     code_csum = calc_code_csum(code)
     trailer = struct.pack(">HH", hdr_csum, code_csum)
