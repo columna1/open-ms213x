@@ -298,6 +298,16 @@ static void set_mark(uint8_t *d, uint8_t bits) {
     d[0x2F] &= (uint8_t)~bits;
     d[file_len - 3] &= (uint8_t)~bits;
 }
+/* A USB name in the header, as some stock images have: a length that counts itself, then the letters */
+static void put_name(unsigned at, const char *text) {
+    unsigned sum = (unsigned)(file[file_len - 4] << 8 | file[file_len - 3]), n = (unsigned)strlen(text) + 1;
+    for (unsigned i = 0; i < n; i++) {
+        uint8_t v = i ? (uint8_t)text[i - 1] : (uint8_t)n;
+        sum += v; sum -= file[at + i];
+        file[at + i] = v;
+    }
+    file[file_len - 4] = (uint8_t)(sum >> 8); file[file_len - 3] = (uint8_t)sum;
+}
 static uint8_t low_bits(int n) {            /* the lowest n bits of the checksum */
     uint8_t v = file[file_len - 3], r = 0;
     while (n--) { uint8_t b = (uint8_t)(v & -v); r |= b; v ^= b; }
@@ -480,10 +490,12 @@ int main(void) {
     }
 
     /* the firmware's mark for an image that has worked is no difference, and gets neither into a backup nor onto a card */
-    for (int im = 0; im < 4; im++) for (int fast = 0; fast < 2; fast++) for (int n = 0; n < 3; n++) {
-        const int s = im > 1;
+    for (int im = 0; im < 4; im++) for (int fast = 0; fast < 2; fast++) for (int n = 0; n < 6; n++) {
+        const int s = im > 1, named = n > 2;
         make_image(pids[im], s, s ? 0x18000 : 0xF6EB);
-        const uint8_t bits = low_bits(n);
+        if (named) { put_name(0x10, "USB3 PLUS Video"); put_name(0x20, "USB3 PLUS Mic"); }
+        const uint8_t bits = low_bits(n % 3);
+        CHECK(!(n % 3) == !bits);
         make_card(VID, pids[im], fast);
         CHECK(run(NULL, NULL) == 0 && WRITTEN());
         set_mark(sim_flash, bits);
@@ -500,14 +512,16 @@ int main(void) {
         sim_flash[0x0E] ^= 1;
         CHECK(run(NULL, "-v") == 1);
         sim_flash[0x0E] ^= 1;
-        if (n) {
+        if (bits) {
             sim_flash[file_len - 3] |= low_bits(1);             /* the trial isn't over: not the image yet */
             CHECK(run(NULL, "-v") == 1);
             sim_flash[file_len - 3] &= (uint8_t)~bits;
-            sim_flash[0x20] = 0xFE; sim_flash[file_len - 3]--;  /* a stock header with a name that ends there: as it is */
-            if (sim_flash[file_len - 3] != 0xFF) {
-                CHECK(backup() == 0 && backup_data[0x2F] == (uint8_t)~bits);
-            }
+            uint8_t was[S_IMAGE_LEN];                           /* a name that ends in that byte: as it is */
+            memcpy(was, file, sizeof was);
+            put_name(0x20, "USB3 PLUS Audio");
+            memcpy(sim_flash, file, file_len);
+            CHECK(backup() == 0 && !memcmp(backup_data, file, file_len) && backup_data[0x2F] == 'o');
+            memcpy(file, was, sizeof was);
         }
         uint8_t was[S_IMAGE_LEN];
         memcpy(was, file, sizeof was);

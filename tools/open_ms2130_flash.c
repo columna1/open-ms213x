@@ -735,14 +735,16 @@ static unsigned image_len(const uint8_t *d, unsigned len, int s) {
 
 /* Once USB has worked, a development build has cleared the same bits in the last header byte and in the header's checksum
  * (src/trial_boot.c). That is no part of the image: a backup with it would get no trial boot. Builds from before that
- * wrote 4F 4B at 0x0C instead. Stock headers can have a name that ends in this byte. */
+ * wrote 4F 4B at 0x0C instead. Stock headers can have a name that ends in this byte: its length, which counts itself,
+ * is at 0x20, and FF = no name. */
 #define TRIAL_AT 0x2Fu
+#define NAME2_AT 0x20u
 static void drop_mark(uint8_t *d, unsigned len, int s) {
     unsigned n = image_len(d, len, s);
     uint8_t cleared = (uint8_t)~d[TRIAL_AT];
     if (d[0x0C] == 0x4F && d[0x0D] == 0x4B) d[0x0C] = d[0x0D] = 0xFF;
     if (!n || (d[n - 3] & cleared)) return;
-    for (unsigned i = 0x10; i < TRIAL_AT; i++) if (d[i] != 0xFF) return;
+    if (d[NAME2_AT] >= TRIAL_AT + 1 - NAME2_AT && d[NAME2_AT] != 0xFF) return;  /* the byte is the name's last letter */
     d[TRIAL_AT] = 0xFF;
     d[n - 3] |= cleared;
 }
