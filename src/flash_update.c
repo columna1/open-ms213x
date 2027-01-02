@@ -70,10 +70,6 @@ void flash_update_page(uint32_t addr, __xdata uint8_t *buf, uint16_t len, uint8_
     if (page == 0u) {
         buf[0] = 0xFFu;
         buf[1] = 0xFFu;
-        if (flash_mark_ok(buf)) {             /* a backup of a running card: a trial of its own again */
-            buf[FLASH_MARK_AT] = 0xFFu;
-            buf[FLASH_MARK_AT + 1u] = 0xFFu;
-        }
     } else if (((uint8_t)page & 0x0Fu) == 0u) {
         spi_flash_sector_erase(addr);
         if (spi_flash_error) return;

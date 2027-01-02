@@ -11,16 +11,11 @@
 #define FLASH_HEADER_LEN 0x30u
 #define FLASH_MAGIC0     0x3Cu
 #define FLASH_MAGIC1     0xC3u
-/* "This image has had USB working" (trial_boot.c) in the header bytes that its checksum leaves out. The stock build
- * date is there in stock images (0x14 first), FF in a new one of ours */
-#define FLASH_MARK_AT    0x0Cu
-#define FLASH_MARK0      0x4Fu
-#define FLASH_MARK1      0x4Bu
+#define FLASH_DATE_AT    0x0Cu  /* 4 bytes that the header's checksum leaves out: the stock build date, FF in ours */
+#define FLASH_TRIAL_AT   0x2Fu  /* FF in a new image of ours, not any more once it has been started (trial_boot.c) */
 
-/* Is this the start of an image that the ROM boots? Has it had USB working? */
 #define flash_magic_ok(p) ((p)[0] == FLASH_MAGIC0 && (p)[1] == FLASH_MAGIC1)
-#define flash_mark_ok(p)  ((p)[FLASH_MARK_AT] == FLASH_MARK0 && (p)[FLASH_MARK_AT + 1u] == FLASH_MARK1)
 
-uint16_t flash_header_checksum(const __xdata uint8_t *p);     /* the magic and the bytes around the mark don't count */
+uint16_t flash_header_checksum(const __xdata uint8_t *p);     /* the magic and the date don't count */
 
 #endif /* FLASH_IMAGE_H */

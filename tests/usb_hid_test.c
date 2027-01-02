@@ -279,8 +279,8 @@ static void test_reload(void) {
     xreg[0xFF10] = 0;                                   /* the chip would not switch to its ROM */
     CHECK(reload_request(1, 'L', 'D') == RELOAD_ERR_STATE && flash_reads == 0u && !reload_armed && !hid_reload_now);
     xreg[0xFF10] = 2;
-    for (trial_dbg_state = TRIAL_WAIT; trial_dbg_state <= TRIAL_WRITE; trial_dbg_state++)    /* the header isn't back yet */
-        CHECK(reload_request(1, 'L', 'D') == RELOAD_ERR_NOT_YET && flash_reads == 0u && !reload_armed);
+    trial_dbg_state = TRIAL_WAIT;                       /* the header isn't valid yet */
+    CHECK(reload_request(1, 'L', 'D') == RELOAD_ERR_NOT_YET && flash_reads == 0u && !reload_armed);
     flash_erase_image();                                /* a new image comes: the trial of this one ends */
     CHECK(trial_dbg_state == TRIAL_OFF && block_erases == 1u);
 
@@ -346,7 +346,7 @@ static void test_cpu_reset(void) {
         restart_request(0);             /* only bit 0 is the reset */
         CHECK(restart_note[3] == 0);
         restart_request(1);
-        CHECK(restart_note[3] == (trial_dbg_state < TRIAL_CHECK || trial_dbg_state > TRIAL_WRITE ? RESTART_REQUEST : 0));
+        CHECK(restart_note[3] == RESTART_REQUEST);
     }
     trial_dbg_state = TRIAL_OFF;
     restart_note[3] = xreg[0xF000] = 0;

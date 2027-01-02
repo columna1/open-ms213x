@@ -71,11 +71,7 @@ int main(void) {
     restart_request(1); CHECK(ticks(50) == 2);
 
 #ifdef HAS_TRIAL_BOOT
-    /* It waits while the start of the image is rewritten, but not for the 3 s before that */
-    for (uint8_t s = TRIAL_CHECK; s <= TRIAL_WRITE; s++) {
-        trial_dbg_state = s; restart_request(1); CHECK(!ticks(50) && !stopped);
-        trial_dbg_state = TRIAL_DONE; CHECK(ticks(2) == 2);
-    }
+    /* The trial boot doesn't hold it up */
     trial_dbg_state = TRIAL_WAIT; restart_request(1); CHECK(ticks(2) == 2);
     trial_dbg_state = TRIAL_FAILED; restart_request(1); CHECK(ticks(2) == 2);
 #endif

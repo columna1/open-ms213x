@@ -40,7 +40,6 @@
 /* The firmware must reach USB with a flash that does not answer: after an error the rest of that operation returns
  * at once, the next one starts afresh. */
 __bit spi_flash_error;
-static __xdata uint8_t spi_erasing;   /* spi_flash_erase_start() not finished yet */
 static void spi_op_begin(void);
 
 /* Runs for every byte of a firmware update. The timeout counts in __data like delay_10us(): in XDATA it would be
@@ -106,15 +105,9 @@ static void spi_wait_busy(void) {
     spi_flash_error = 1u;
 }
 
-/* An operation during a background erase waits for the erase first */
 static void spi_op_begin(void) {
     spi_flash_error = 0u;
     SPICFG &= 0x3F;
-    if (spi_erasing) {
-        spi_erasing = 0u;
-        spi_wait_busy();
-        spi_flash_error = 0u;
-    }
 }
 
 /* End a program or erase command and wait until the flash has done it */
@@ -242,33 +235,16 @@ static void spi_erase_cmd(uint8_t op, uint32_t addr) {
     spi_op_begin();
     spi_write_enable();
     spi_begin_addr(op, addr);
-    SPI_CS = 1;
-}
-
-/* Sector erase without the wait, which can take longer than the main loop should stand still */
-void spi_flash_erase_start(uint32_t addr) {
-    spi_erase_cmd(SPI_CMD_SECTOR_ERASE, addr);
-    spi_erasing = 1u;
-}
-
-uint8_t spi_flash_erase_busy(void) {
-    uint8_t st;
-    if (!spi_erasing) return 0u;
-    st = spi_read_status();
-    if (!spi_flash_error && (st & SPI_SR_WIP)) return 1u;
-    spi_erasing = 0u;
-    return 0u;
+    spi_end_busy();
 }
 
 void spi_flash_sector_erase(uint32_t addr) {
     spi_erase_cmd(SPI_CMD_SECTOR_ERASE, addr);
-    spi_wait_busy();
 }
 
 #ifndef BOARD_MS2130S
 void spi_flash_block_erase(uint32_t addr) {
     spi_erase_cmd(SPI_CMD_BLOCK_ERASE, addr);
-    spi_wait_busy();
 }
 #endif
 

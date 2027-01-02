@@ -45,6 +45,13 @@ def main() -> int:
     assert not layout_ok(img, [(0xF6E4, CATCH)])
     assert not layout_ok(img, [(0xF6E3, CATCH + b"\x00")])   # runs past the end of the code
 
+    # The low byte of the header checksum always has a bit that the trial boot can clear
+    for size in range(1, 600):
+        img = pack_fw.pack_image(bytes(size))
+        n = int.from_bytes(img[2:4], "big")
+        assert img[0x2F] == 0xFF and img[0x30 + n + 1] and n - size in (0, 1) and layout_ok(img, [])
+    assert pack_fw.pack_ms2130s(bytes(9))[pack_fw.MS2130S_IMAGE_LEN - 3]
+
     # One wrong byte in either piece
     for addr in (0xF20B, 0xF213, 0xF6E3, 0xF6EA):
         bad = bytearray(code)

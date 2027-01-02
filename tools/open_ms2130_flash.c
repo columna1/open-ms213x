@@ -645,11 +645,14 @@ static int hid_read(uint8_t *buf, unsigned addr, unsigned len) {
     return 0;
 }
 
-/* The first 8 bytes of the flash, over HID, which every firmware has */
-static int read_start(uint8_t v[8]) {
-    int r = hid_page_cmd(OP_FLASH_READ, 0);
-    if (!r) r = hid_set((uint8_t[8]){ OP_FLASH_READ }, TIMEOUT);
-    return r ? r : hid_get(v);
+/* 8 * n bytes of one page of the flash, over HID, which every firmware has */
+static int read_some(unsigned addr, uint8_t *v, unsigned n) {
+    int r = hid_page_cmd(OP_FLASH_READ, addr / PAGE);
+    for (unsigned i = 0; !r && i < n; i++) {
+        r = hid_set((uint8_t[8]){ OP_FLASH_READ, 0, 0, 0, 0, 0, (uint8_t)(addr % PAGE + 8 * i) }, TIMEOUT);
+        if (!r) r = hid_get(v + 8 * i);
+    }
+    return r;
 }
 
 /* Without the fast protocol: firmware that does not know the report framing of a HID class
@@ -657,7 +660,7 @@ static int read_start(uint8_t v[8]) {
 static int hid_check(void) {
     static const uint8_t none[8] = { 0 };
     uint8_t v[8];
-    int r = read_start(v);
+    int r = read_some(0, v, 1);
     if (r) return fail("Reading", r);
     if (memcmp(v, none, 8)) return 0;
     fprintf(stderr, "REFUSED: the card answers with zeros only. Nothing was written. open-ms213x from before the\n"
@@ -709,24 +712,41 @@ static int hid_write(uint8_t *img, unsigned len, unsigned first) {
 
 /* --- image files --- */
 
+/* The bytes at 0x0C, stock's build date, don't count */
+static uint16_t header_sum(const uint8_t *d) {
+    uint16_t h = 0;
+    for (unsigned i = 2; i < HEADER_LEN; i++) if (i < 0x0C || i > 0x0F) h = (uint16_t)(h + d[i]);
+    return h;
+}
+
 /* Length of the image at d (which has len bytes), 0 = bad header, length or checksums */
 static unsigned image_len(const uint8_t *d, unsigned len, int s) {
-    uint16_t h = 0, c = 0;
+    uint16_t h, c = 0;
     unsigned n;
     if (len < HEADER_LEN + 4 || d[0] != 0x3C || d[1] != 0xC3) return 0;
     if (!s && !(d[2] | d[3])) return 0;         /* no code: both sums of nothing are 0, so zeros would pass */
     n = s ? S_IMAGE_LEN : HEADER_LEN + (unsigned)(d[2] << 8 | d[3]) + 4u;
     if (n > len) return 0;
-    for (unsigned i = 2; i < HEADER_LEN; i++) if (i < 0x0C || i > 0x0F) h = (uint16_t)(h + d[i]);
+    h = header_sum(d);
     for (unsigned i = HEADER_LEN; i < n - 4; i++) c = (uint16_t)(c + d[i]);
     d += n - 4;
     return d[0] == h >> 8 && d[1] == (h & 0xFF) && d[2] == c >> 8 && d[3] == (c & 0xFF) ? n : 0;
 }
 
-/* The firmware marks its image in the flash once USB has worked (src/trial_boot.c), in header bytes that the checksum
- * leaves out. It is no part of the image: a backup with it would get no trial boot. */
-static void drop_mark(uint8_t *d) {
+/* Once USB has worked, a development build has cleared the same bits in the last header byte and in the header's checksum
+ * (src/trial_boot.c). That is no part of the image: a backup with it would get no trial boot. Builds from before that
+ * wrote 4F 4B at 0x0C instead. Stock headers can have a name that ends in this byte: its length, which counts itself,
+ * is at 0x20, and FF = no name. */
+#define TRIAL_AT 0x2Fu
+#define NAME2_AT 0x20u
+static void drop_mark(uint8_t *d, unsigned len, int s) {
+    unsigned n = image_len(d, len, s);
+    uint8_t cleared = (uint8_t)~d[TRIAL_AT];
     if (d[0x0C] == 0x4F && d[0x0D] == 0x4B) d[0x0C] = d[0x0D] = 0xFF;
+    if (!n || (d[n - 3] & cleared)) return;
+    if (d[NAME2_AT] >= TRIAL_AT + 1 - NAME2_AT && d[NAME2_AT] != 0xFF) return;  /* the byte is the name's last letter */
+    d[TRIAL_AT] = 0xFF;
+    d[n - 3] |= cleared;
 }
 
 /* The product ID in the image's USB device descriptors, 0 = none, or more than one */
@@ -760,7 +780,7 @@ static int load_image(const char *name, struct image *m) {
         fprintf(stderr, "%s: not a firmware image, or damaged (header, length or checksums)\n", name);
         return -1;
     }
-    drop_mark(m->d);
+    drop_mark(m->d, m->len, m->s);
     m->pid = image_pid(m->d, n);
     return 0;
 }
@@ -805,8 +825,8 @@ static int read_page(unsigned page, uint8_t *p, int fast) {
 
 /* An MS2130S or MS2131S that runs from its flash: does the image have the header its ROM takes? Only the bytes up to
  * 0x0B count. After them come the stock build date and two USB names (0x10 and 0x20, FF = none), which only the stock
- * firmware reads. The magic isn't compared: open-ms213x takes it out for the first seconds of a new image. Blank = after
- * a broken update, nothing to compare with. */
+ * firmware reads, and open-ms213x's trial boot changes the last byte. The magic isn't compared either: earlier builds took
+ * it out for the first seconds of a new image. Blank = after a broken update, nothing to compare with. */
 static int same_header(const struct image *m, int fast) {
     uint8_t p[PAGE];
     if (read_page(0, p, fast)) return -1;
@@ -957,16 +977,19 @@ static int start_from_rom(uint16_t pid) {
 }
 
 /*
- * After a start by this tool: may the card be unplugged? The first start of a development build takes the magic out of the
- * flash before USB, and writes it back once USB has worked for 3 s (src/trial_boot.c). A release leaves it there.
- * Returns 1 = it is there, 0 = not within 10 s, -1 = can't tell: an image with a build date, so perhaps not one of ours,
+ * After a start by this tool: may the card be unplugged? The first start of a development build makes its header checksum
+ * wrong before USB, and right again once USB has worked for 3 s (src/trial_boot.c). Earlier builds did that with the magic.
+ * A release leaves both alone.
+ * Returns 1 = the ROM would start it, 0 = not within 10 s, -1 = can't tell: an image with a build date, so perhaps not one of ours,
  * more than one card that it could be, or a card that can't be opened or read.
  */
 #define HEADER_TRIES 20
 #define HEADER_MS    500        /* not more often: constant requests would make the card's 3 s longer */
 static int wait_header(const struct image *m, uint16_t pid) {
     char sn[sizeof card_sn] = "";
-    uint8_t v[8];
+    uint8_t h[HEADER_LEN], v[8];
+    unsigned at = image_len(m->d, m->len, m->s) - 3u;           /* the checksum's low byte, the only one that changes */
+    unsigned from = at % PAGE > PAGE - 8 ? at / PAGE * PAGE + PAGE - 8 : at;
     int roms, same, answered = 0;
 
     if (m->d[0x0C] != 0xFF || m->d[0x0D] != 0xFF) return -1;
@@ -978,8 +1001,8 @@ static int wait_header(const struct image *m, uint16_t pid) {
     close_card();               /* libusb: a new context, see count_cards() */
     if (usb_init() || open_card(sn[0] ? sn : NULL)) return -1;
     for (int i = 0; i < HEADER_TRIES; i++) {
-        if (!read_start(v)) {
-            if (v[0] == 0x3C && v[1] == 0xC3) return 1;
+        if (!read_some(0, h, HEADER_LEN / 8) && !read_some(from, v, 1)) {
+            if (h[0] == 0x3C && h[1] == 0xC3 && v[at - from] == (header_sum(h) & 0xFF)) return 1;
             answered = 1;
         }
         sleep_ms(HEADER_MS);
@@ -1059,7 +1082,7 @@ int main(int argc, char **argv) {
     }
     t1 = now();
     if (fast ? fast_read(got, len) : hid_read(got, 0, len)) goto done;
-    drop_mark(got);
+    drop_mark(got, len, card.s);
     if (!out && !verify_only) fprintf(stderr, "Write %.1f s, ", t1 - t0);
     fprintf(stderr, "read %.1f s\n", now() - t1);
     if (out) {
